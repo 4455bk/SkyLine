@@ -22,6 +22,7 @@ namespace
 	std::atomic<bool>          loadMode = false;  // after startup, loading screens only
 	std::atomic<bool>          loadShown = false;
 	std::atomic<std::int64_t>  lastPresentMs = 0;
+	std::atomic<std::uint32_t> presentCount = 0;
 
 	// Startup, or after it while a loading screen is shown, so the bar is gone from the first frame after it closes.
 	bool Showing() { return !loadMode || (loadShown && LoadScreen::Active()); }
@@ -36,6 +37,7 @@ namespace
 		Inner,    // DXGI's Present hooked
 	};
 	Route                  route = Route::Unknown;  // render thread only
+	std::atomic<bool>      framesShowStatus = false;  // set on the render thread, read by the overlay thread
 	std::atomic<void**>    innerSlot = nullptr;     // set by the lookup thread
 	std::atomic<bool>      innerLookupDone = false;
 	Present_t              innerPresent = nullptr;
@@ -67,6 +69,7 @@ namespace
 	ID3D11PixelShader*        psSrgb = nullptr;    // back buffer stores sRGB-encoded values: write as is
 	ID3D11PixelShader*        psLinear = nullptr;  // _SRGB views and scRGB float: convert to linear
 	ID3D11BlendState*         blend = nullptr;
+	ID3D11BlendState*         blendLayer = nullptr;  // into a UI layer, only as much as the layer covers the frame
 	ID3D11RasterizerState*    raster = nullptr;
 	ID3D11Texture2D*          texture = nullptr;
 	ID3D11ShaderResourceView* view = nullptr;
@@ -77,6 +80,8 @@ namespace
 	bool                      failed = false;
 	POINT                     loggedAt{ -1, -1 };
 	bool                      loggedFormat = false;
+	int                       loggedTarget = -1;  // 0 = the back buffer, 1 = it and a UI layer, 2 = a UI layer
+	int                       targetChanges = 0;
 
 	constexpr char Shader[] = R"(
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD; };
@@ -127,6 +132,7 @@ float4 ps(V i) : SV_Target
 		SafeRelease(view);
 		SafeRelease(texture);
 		SafeRelease(raster);
+		SafeRelease(blendLayer);
 		SafeRelease(blend);
 		SafeRelease(psLinear);
 		SafeRelease(psSrgb);
@@ -286,11 +292,15 @@ float4 ps(V i) : SV_Target
 		rt.DestBlendAlpha = D3D11_BLEND_ONE;
 		rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
 		rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		// Into a UI layer only as much as the layer covers the frame, its alpha kept, so laid over the back buffer the status shows once.
+		D3D11_BLEND_DESC ld = bd;
+		ld.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_ALPHA;
 		D3D11_RASTERIZER_DESC rd{};
 		rd.FillMode = D3D11_FILL_SOLID;
 		rd.CullMode = D3D11_CULL_NONE;
 		rd.DepthClipEnable = TRUE;
-		ok = ok && SUCCEEDED(device->CreateBlendState(&bd, &blend)) && SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
+		ok = ok && SUCCEEDED(device->CreateBlendState(&bd, &blend)) && SUCCEEDED(device->CreateBlendState(&ld, &blendLayer)) &&
+		     SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
 		if (!ok) {
 			logger::error("Shader setup failed, status not drawn into frames");
 		} else {
@@ -441,7 +451,59 @@ float4 ps(V i) : SV_Target
 		SafeRelease(a_back);
 	}
 
-	void Draw(IDXGISwapChain* a_swapChain)
+	bool SameObject(IUnknown* a_a, IUnknown* a_b)
+	{
+		IUnknown* a = nullptr;
+		IUnknown* b = nullptr;
+		a_a->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&a));
+		a_b->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&b));
+		const bool same = a && a == b;
+		SafeRelease(a);
+		SafeRelease(b);
+		return same;
+	}
+
+	// The game's UI render target, referenced, when a mod moved the UI into a layer it lays over the frame before or after Present (Community Shaders), else null.
+	ID3D11RenderTargetView* UiLayer(ID3D11Texture2D* a_back, const D3D11_TEXTURE2D_DESC& a_backDesc)
+	{
+		const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
+		auto* const rtv = data ? reinterpret_cast<ID3D11RenderTargetView*>(data->renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
+		if (!rtv) {
+			return nullptr;
+		}
+		ID3D11Resource*  resource = nullptr;
+		ID3D11Device*    owner = nullptr;
+		ID3D11Texture2D* layer = nullptr;
+		rtv->GetResource(&resource);
+		rtv->GetDevice(&owner);
+		D3D11_RENDER_TARGET_VIEW_DESC vd{};
+		rtv->GetDesc(&vd);
+		bool use = resource && owner && !SameObject(resource, a_back) && SameObject(owner, device) &&
+		           vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+		           SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&layer)));
+		if (use) {
+			D3D11_TEXTURE2D_DESC ld{};
+			layer->GetDesc(&ld);
+			use = ld.Width == a_backDesc.Width && ld.Height == a_backDesc.Height && ld.SampleDesc.Count == 1;
+		}
+		SafeRelease(layer);
+		SafeRelease(owner);
+		SafeRelease(resource);
+		if (!use) {
+			return nullptr;
+		}
+		rtv->AddRef();
+		return rtv;
+	}
+
+	bool IsSrgb(DXGI_FORMAT a_format)
+	{
+		return a_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || a_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+		       a_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+	}
+
+	// a_uiLayer: the status may go into the game's UI layer, at the game's Present only.
+	void Draw(IDXGISwapChain* a_swapChain, bool a_uiLayer)
 	{
 		if (failed) {
 			return;
@@ -489,24 +551,47 @@ float4 ps(V i) : SV_Target
 		}
 		D3D11_TEXTURE2D_DESC bd{};
 		back->GetDesc(&bd);
-		DXGI_FORMAT format;
-		bool        linear;
-		if (!ViewFormat(bd.Format, format, linear)) {
-			if (!loggedFormat) {
-				loggedFormat = true;
-				logger::warn("Back buffer format {} not handled, status not drawn into frames", static_cast<int>(bd.Format));
-			}
+		const auto at = Frame::Place({ static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) }, { width, height }, spot);
+		if (at.x < 0 || at.y < 0 || at.x + width > static_cast<int>(bd.Width) || at.y + height > static_cast<int>(bd.Height)) {
 			ReleaseBack(back);
 			return;
 		}
-		// The RTV is made per frame and released before Present, a held back buffer reference would make ResizeBuffers fail.
-		D3D11_RENDER_TARGET_VIEW_DESC rd{};
-		rd.Format = format;
-		rd.ViewDimension = bd.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
-		ID3D11RenderTargetView* rtv = nullptr;
-		const auto at = Frame::Place({ static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) }, { width, height }, spot);
-		if (at.x >= 0 && at.y >= 0 && at.x + width <= static_cast<int>(bd.Width) && at.y + height <= static_cast<int>(bd.Height) &&
-			SUCCEEDED(device->CreateRenderTargetView(back, &rd, &rtv))) {
+		// Into the back buffer, and into a mod's UI layer as much as that covers the frame, so the status shows once over the UI before or after Present.
+		ID3D11RenderTargetView* layerRtv = a_uiLayer && !on12 ? UiLayer(back, bd) : nullptr;
+		bool                    layerLinear = false;
+		if (layerRtv) {
+			// A UI layer holds the sRGB-encoded values the game's UI writes, whatever its format, unless the view converts.
+			D3D11_RENDER_TARGET_VIEW_DESC vd{};
+			layerRtv->GetDesc(&vd);
+			layerLinear = IsSrgb(vd.Format);
+		}
+		ID3D11RenderTargetView* backRtv = nullptr;
+		bool                    backLinear = false;
+		if (DXGI_FORMAT format; ViewFormat(bd.Format, format, backLinear)) {
+			// The RTV is made per frame and released before Present, a held back buffer reference would make ResizeBuffers fail.
+			D3D11_RENDER_TARGET_VIEW_DESC rd{};
+			rd.Format = format;
+			rd.ViewDimension = bd.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+			if (FAILED(device->CreateRenderTargetView(back, &rd, &backRtv))) {
+				backRtv = nullptr;
+			}
+		} else if (!loggedFormat) {
+			loggedFormat = true;
+			logger::warn("Back buffer format {} not handled, status not drawn into it", static_cast<int>(bd.Format));
+		}
+		if (backRtv || layerRtv) {
+			const int target = !layerRtv ? 0 : backRtv ? 1 : 2;
+			if (target != loggedTarget && targetChanges < 20) {
+				loggedTarget = target;
+				if (++targetChanges == 20) {
+					logger::info("[{:6.1f} s] Status target changed 20 times, not logged from here", Status::Uptime());
+				} else {
+					constexpr const char* targets[] = { "the back buffer",
+						"the back buffer and the game's UI layer, which a mod lays over the frame",
+						"the game's UI layer, which a mod lays over the frame" };
+					logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(), targets[target]);
+				}
+			}
 			if (at.x != loggedAt.x || at.y != loggedAt.y) {
 				loggedAt = at;
 				logger::info("[{:6.1f} s] Status drawn into frames at {},{} ({}x{} in {}x{})", Status::Uptime(), at.x, at.y, width,
@@ -522,17 +607,26 @@ float4 ps(V i) : SV_Target
 			context->HSSetShader(nullptr, nullptr, 0);
 			context->DSSetShader(nullptr, nullptr, 0);
 			context->GSSetShader(nullptr, nullptr, 0);
-			context->PSSetShader(linear ? psLinear : psSrgb, nullptr, 0);
 			context->PSSetShaderResources(0, 1, &view);
 			context->RSSetState(raster);
 			context->RSSetViewports(1, &vp);
-			context->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
 			context->OMSetDepthStencilState(nullptr, 0);
-			context->OMSetRenderTargets(1, &rtv, nullptr);
-			context->Draw(4, 0);
+			const auto drawInto = [&](ID3D11RenderTargetView* a_rtv, ID3D11BlendState* a_blend, bool a_linear) {
+				context->PSSetShader(a_linear ? psLinear : psSrgb, nullptr, 0);
+				context->OMSetBlendState(a_blend, nullptr, 0xFFFFFFFF);
+				context->OMSetRenderTargets(1, &a_rtv, nullptr);
+				context->Draw(4, 0);
+			};
+			if (backRtv) {
+				drawInto(backRtv, blend, backLinear);
+			}
+			if (layerRtv) {
+				drawInto(layerRtv, blendLayer, layerLinear);
+			}
 			game.Restore();
-			rtv->Release();
 		}
+		SafeRelease(layerRtv);
+		SafeRelease(backRtv);
 		ReleaseBack(back);
 	}
 
@@ -569,7 +663,7 @@ float4 ps(V i) : SV_Target
 					logger::warn("[{:6.1f} s] The last queue submitted to before Present changed, drawing may be out of order", Status::Uptime());
 				}
 				if (Showing()) {
-					Draw(a_swapChain);
+					Draw(a_swapChain, false);
 				}
 			}
 		}
@@ -586,30 +680,42 @@ float4 ps(V i) : SV_Target
 		TAIL_CALL return innerPresent(a_swapChain, a_sync, a_flags);
 	}
 
-	// Finds Present's slot in DXGI's swapchain vtable from a throwaway swapchain made with the system d3d11.dll. It can take seconds, so it runs apart.
-	void LookUpInner()
+	// Present's slot in the vtable of a throwaway swapchain made with the system d3d11.dll, and whether that Present is the system dxgi.dll's own code.
+	void** ThrowawaySlot(D3D_DRIVER_TYPE a_driver, bool& a_inDxgi)
 	{
+		a_inDxgi = false;
 		const auto d3d11 = SystemD3D11();
 		const auto create = d3d11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")) : nullptr;
 		const auto window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
 		IDXGISwapChain*      chain = nullptr;
 		ID3D11Device*        dummy = nullptr;
 		ID3D11DeviceContext* dummyContext = nullptr;
+		void**               slot = nullptr;
 		if (create && window) {
 			DXGI_SWAP_CHAIN_DESC desc{};
 			desc.BufferCount = 1;
 			desc.BufferDesc.Width = 8;
 			desc.BufferDesc.Height = 8;
-			desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			// 10-bit, since Auto HDR makes shaders on an 8-bit one's device and a CreatePixelShader hook passed those to a wrapper that crashed.
+			desc.BufferDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 			desc.OutputWindow = window;
 			desc.SampleDesc.Count = 1;
 			desc.Windowed = TRUE;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-			create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
+			const auto hr = create(nullptr, a_driver, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
+			if (FAILED(hr)) {
+				logger::warn("[{:6.1f} s] Throwaway swapchain failed {:08X}", Status::Uptime(), static_cast<std::uint32_t>(hr));
+			}
 		}
 		if (chain) {
-			innerSlot = &(*reinterpret_cast<void***>(chain))[8];
+			slot = &(*reinterpret_cast<void***>(chain))[8];
+			wchar_t system[MAX_PATH]{};
+			GetSystemDirectoryW(system, MAX_PATH);
+			const auto dxgi = GetModuleHandleW((std::filesystem::path(system) / L"dxgi.dll").c_str());
+			HMODULE    owner = nullptr;
+			a_inDxgi = dxgi && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				static_cast<LPCWSTR>(*slot), &owner) && owner == dxgi;
 		}
 		SafeRelease(chain);
 		SafeRelease(dummyContext);
@@ -617,6 +723,24 @@ float4 ps(V i) : SV_Target
 		if (window) {
 			DestroyWindow(window);
 		}
+		return slot;
+	}
+
+	// Finds Present's slot in DXGI's own swapchain vtable. It can take seconds, so it runs apart.
+	void LookUpInner()
+	{
+		bool inDxgi = false;
+		auto slot = ThrowawaySlot(D3D_DRIVER_TYPE_HARDWARE, inDxgi);
+		// ReShade wraps the throwaway even through the system d3d11.dll, but leaves WARP devices alone, so a WARP one gives DXGI's own vtable.
+		if (slot && !inDxgi) {
+			bool warpInDxgi = false;
+			const auto warp = ThrowawaySlot(D3D_DRIVER_TYPE_WARP, warpInDxgi);
+			logger::info("[{:6.1f} s] Throwaway swapchain was wrapped, WARP one {}", Status::Uptime(), warpInDxgi ? "is DXGI's own" : "too");
+			if (warpInDxgi) {
+				slot = warp;
+			}
+		}
+		innerSlot = slot;
 		innerLookupDone = true;
 	}
 
@@ -628,12 +752,14 @@ float4 ps(V i) : SV_Target
 		ID3D11Texture2D*     back = nullptr;
 		if (FAILED(a_swapChain->GetDesc(&desc)) ||
 			FAILED(a_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back)))) {
+			framesShowStatus = true;
 			return;
 		}
 		D3D11_TEXTURE2D_DESC bd{};
 		back->GetDesc(&bd);
 		back->Release();
 		if (bd.Width == desc.BufferDesc.Width && bd.Height == desc.BufferDesc.Height) {
+			framesShowStatus = true;
 			return;
 		}
 		logger::info("[{:6.1f} s] Back buffer {}x{} isn't the swapchain's {}x{}, a wrapper presents another image, looking up DXGI's Present",
@@ -668,14 +794,16 @@ float4 ps(V i) : SV_Target
 				LogSwapChain(a_swapChain);
 			}
 			lastPresentMs = static_cast<std::int64_t>(Status::Uptime() * 1000.0);
+			++presentCount;
 			if (route == Route::Unknown) {
 				CheckRoute(a_swapChain);
 			}
 			if (route == Route::Waiting && innerLookupDone) {
 				InstallInner();
 			}
-			if (route == Route::Game && Showing()) {
-				Draw(a_swapChain);
+			// While the layer over the window shows the status, a copy in the wrapper's buffer would show twice (upscaled) or not at all.
+			if (route == Route::Game && Showing() && !Status::layerHoldsStatus) {
+				Draw(a_swapChain, true);
 			}
 			return route == Route::Inner;
 		}
@@ -696,10 +824,14 @@ float4 ps(V i) : SV_Target
 		const auto hr = a_next(a_swapChain, a_sync, a_flags);
 		inGamePresent = false;
 		framesWithoutInner = innerReached ? 0 : framesWithoutInner + 1;
+		if (innerReached) {
+			framesShowStatus = true;
+		}
 		if (framesWithoutInner >= 3) {
 			// The slot stays hooked, it only passes through from here.
 			logger::warn("[{:6.1f} s] DXGI's Present not reached for 3 frames, status drawn into the wrapper's buffer", Status::Uptime());
 			route = Route::Game;
+			framesShowStatus = false;
 			ReleaseAll();
 			failed = false;
 			textureVersion = 0;
@@ -766,6 +898,12 @@ namespace Frame
 	}
 
 	double LastPresent() { return lastPresentMs / 1000.0; }
+
+	std::uint32_t Presents() { return presentCount; }
+
+	bool FramesShowStatus() { return framesShowStatus; }
+
+	HMODULE SystemD3D11() { return ::SystemD3D11(); }
 
 	void Publish(std::vector<std::uint32_t> a_bgra, int a_width, int a_height, const Spot& a_spot)
 	{

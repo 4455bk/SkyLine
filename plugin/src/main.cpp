@@ -4,6 +4,8 @@
 #include "sampler.h"
 #include "state.h"
 
+#include <d3d11.h>
+
 // Startup status from import-table hooks, SKSE messages, menu events and the sampler. Game code is patched only with bLoadingScreens (loadscreen.cpp).
 
 namespace
@@ -373,8 +375,31 @@ namespace
 		TAIL_CALL return _CreateWindowExW(a_exStyle, a_class, a_name, a_style, a_x, a_y, a_width, a_height, a_parent, a_menu, a_instance, a_param);
 	}
 
+	PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN _D3D11CreateDeviceAndSwapChain;
+
+	// Holds the game's device creation until the layer's devices exist, since making them at the same time crashed or hung the game in ReShade.
+	HRESULT WINAPI HookD3D11CreateDeviceAndSwapChain(IDXGIAdapter* a_adapter, D3D_DRIVER_TYPE a_type, HMODULE a_software, UINT a_flags,
+		const D3D_FEATURE_LEVEL* a_levels, UINT a_count, UINT a_sdk, const DXGI_SWAP_CHAIN_DESC* a_desc, IDXGISwapChain** a_chain,
+		ID3D11Device** a_device, D3D_FEATURE_LEVEL* a_level, ID3D11DeviceContext** a_context)
+	{
+		if (WaitForSingleObject(Status::layerPrepared, 2000) != WAIT_OBJECT_0) {
+			logger::info("[{:6.1f} s] The layer's device isn't made yet, the game's goes first", Status::Uptime());
+		}
+		const auto hr = _D3D11CreateDeviceAndSwapChain(a_adapter, a_type, a_software, a_flags, a_levels, a_count, a_sdk, a_desc, a_chain,
+			a_device, a_level, a_context);
+		if (!Status::gameDevice.exchange(true)) {
+			logger::info("[{:6.1f} s] The game's device is made", Status::Uptime());
+		}
+		return hr;
+	}
+
 	void InstallHooks(const SKSE::LoadInterface* a_skse)
 	{
+		_D3D11CreateDeviceAndSwapChain = reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(PatchImport(GetModuleHandleW(nullptr),
+			"d3d11.dll", "D3D11CreateDeviceAndSwapChain", reinterpret_cast<void*>(&HookD3D11CreateDeviceAndSwapChain)));
+		if (!_D3D11CreateDeviceAndSwapChain) {
+			Status::gameDevice = true;
+		}
 		const auto game = GetModuleHandleW(nullptr);
 		Patch(game, "The game exe", "CreateFileA", &HookCreateFileA, _CreateFileA);
 		Patch(game, "The game exe", "CreateFileW", &HookCreateFileW, _CreateFileW);
@@ -568,14 +593,14 @@ namespace
 	std::filesystem::path IniPath()
 	{
 		auto ini = DllPath();
-		return ini.empty() ? ini : ini.replace_extension(L".ini");
+		return ini.empty() ? ini : ini.replace_filename(L"SkyLine.ini");
 	}
 
 	// SkyLine_Custom.ini next to SkyLine.ini, each key set there overrides the main ini.
 	std::filesystem::path CustomIniPath()
 	{
 		auto ini = DllPath();
-		return ini.empty() ? ini : ini.replace_filename(ini.stem().wstring() + L"_Custom.ini");
+		return ini.empty() ? ini : ini.replace_filename(L"SkyLine_Custom.ini");
 	}
 
 	int IniInt(const wchar_t* a_key, int a_default)
@@ -600,7 +625,7 @@ namespace
 		for (std::filesystem::directory_iterator it(a_folder, ec), end; !ec && it != end; it.increment(ec)) {
 			const auto ext = it->path().extension().wstring();
 			std::error_code typeEc;
-			if (it->is_regular_file(typeEc) && std::ranges::any_of(std::initializer_list{ L".jpg", L".jpeg", L".png", L".bmp" },
+			if (it->is_regular_file(typeEc) && std::ranges::any_of(std::initializer_list{ L".jpg", L".jpeg", L".png", L".bmp", L".dds" },
 													[&](const wchar_t* a_ext) { return _wcsicmp(ext.c_str(), a_ext) == 0; })) {
 				images.push_back(it->path());
 			}
@@ -655,7 +680,7 @@ namespace
 			if (std::error_code ec; std::filesystem::is_directory(s.splashImage, ec)) {
 				s.splashImage = RandomImage(s.splashImage);
 				if (s.splashImage.empty()) {
-					logger::warn("sSplashImage folder has no jpg, png or bmp");
+					logger::warn("sSplashImage folder has no jpg, png, bmp or dds");
 				} else {
 					logger::info("Splash image picked from folder: {}", SKSE::stl::utf16_to_utf8(s.splashImage.filename().wstring()).value_or("?"));
 				}
@@ -835,6 +860,12 @@ extern "C" DLLEXPORT bool SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 
 	const auto game = REL::Module::get().version();
 	logger::info("[{:6.1f} s] {} {} (game {})", Status::Uptime(), Version::PROJECT, Version::NAME, game.string());
+	if (const auto dll = DllPath(); !dll.empty() && _wcsicmp(dll.filename().c_str(), L"SkyLine.dll") != 0) {
+		std::error_code ec;
+		if (std::filesystem::exists(std::filesystem::path(dll).replace_filename(L"SkyLine.dll"), ec)) {
+			logger::warn("An old SkyLine.dll is next to this one and loads too, delete it");
+		}
+	}
 	const auto settings = LoadSettings();
 	if (!settings.enabled) {
 		logger::info("bEnabled=0 in the ini, nothing to do");

@@ -1,12 +1,12 @@
 # SkyLine: startup status line for Skyrim SE 1.5.97 and AE 1.6.317+ (CommonLibSSE-NG v12, clang-cl cross-build).
 cmake_minimum_required(VERSION 3.21)
-project(SkyLine VERSION 1.5.0 LANGUAGES CXX)
+project(SkyLine VERSION 1.6.0 LANGUAGES CXX)
 configure_file(cmake/Version.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/Version.h @ONLY)
 # Static CRT, so Windows needs no VC++ runtime of a matching version.
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 find_package(CommonLibSSE CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/overlay.cpp src/sampler.cpp src/frame.cpp src/loadscreen.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp src/overlay.cpp src/sampler.cpp src/frame.cpp src/loadscreen.cpp src/layer.cpp)
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
 if(MSVC)
   target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
