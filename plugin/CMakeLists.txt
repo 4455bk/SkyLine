@@ -4,6 +4,8 @@ project(SkyLine VERSION 1.6.0 LANGUAGES CXX)
 configure_file(cmake/Version.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/Version.h @ONLY)
 # Static CRT, so Windows needs no VC++ runtime of a matching version.
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+# CommonLibSSE exports Microsoft::DirectXTK in its public link interface.
+find_package(directxtk CONFIG REQUIRED)
 find_package(CommonLibSSE CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 add_library(${PROJECT_NAME} SHARED src/main.cpp src/overlay.cpp src/sampler.cpp src/frame.cpp src/loadscreen.cpp src/layer.cpp)
