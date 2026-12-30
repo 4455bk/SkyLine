@@ -1,17 +1,29 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
   "name": "commonlibsse-ng",
-  "version-semver": "3.7.0",
-  "port-version": 2,
-  "description": "A reverse engineered resource for developing SKSE plugins, supporting Skyrim SE and AE runtimes.",
-  "homepage": "https://github.com/CharmedBaryon/CommonLibSSE-NG",
+  "version-semver": "4.39.5",
+  "port-version": 0,
+  "description": "MIT-licensed CommonLibSSE-NG 4.39.5 fork with Renderer::GetRendererDataSingleton support.",
+  "homepage": "https://github.com/FatelessAI/CommonLibVR",
   "license": "MIT",
   "supports": "windows & x64",
   "dependencies": [
-    { "name": "vcpkg-cmake-config", "host": true },
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    },
+    "directxmath",
+    "directxtk",
     "fmt",
+    "nlohmann-json",
     "rapidcsv",
+    "simpleini",
     "spdlog",
+    "toml11",
     "xbyak"
   ]
 }
