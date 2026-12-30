@@ -91,7 +91,7 @@ jobs:
           $plugins = Join-Path $package "SKSE/Plugins"
           New-Item -ItemType Directory -Path $plugins -Force | Out-Null
 
-          $dll = Join-Path $env:GITHUB_WORKSPACE "build/SkyLine.dll"
+          $dll = Join-Path $env:GITHUB_WORKSPACE "build/!SkyLine.dll"
           if (!(Test-Path $dll)) {
             throw "Build output not found: $dll"
           }
